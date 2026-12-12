@@ -1,3 +1,6 @@
+# Runtime cache written by the extension (arch_cache.json)
+storage/
+
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[codz]

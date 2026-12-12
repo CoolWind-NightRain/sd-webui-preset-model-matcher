@@ -1,27 +1,41 @@
-"""Forge Neo hook that filters the Checkpoint dropdown by the UI Preset.
+"""Forge Neo hooks that apply the UI Preset to every model picker.
 
-No WebUI source file is modified.  Forge creates the preset and checkpoint
-dropdowns and wires ``ui_forge_preset.change`` to ``main_entry.on_preset_change``;
-this module replaces those two module-level callables before the UI is built:
+No WebUI source file is modified.  Three independent integrations share one
+preset change event:
 
-  * ``main_entry.refresh_models`` gains a filtering step for its checkpoint
-    list (covers startup, the refresh button and the root ``load`` event).
-  * ``main_entry.on_preset_change`` keeps Forge's 22 updates but replaces the
-    first one (the checkpoint dropdown) with filtered choices and a value that
-    is guaranteed to exist in those choices.
+  * **Checkpoints** -- Forge creates the preset and checkpoint dropdowns and
+    wires ``ui_forge_preset.change`` to ``main_entry.on_preset_change``; this
+    module replaces ``main_entry.refresh_models`` and
+    ``main_entry.on_preset_change`` before the UI is built, so startup, the
+    refresh button and the root ``load`` event all see the filtered list.
 
-The originals are restored on ``on_script_unloaded``.  The replacement is done
-in ``on_before_ui``: ``forge_main_entry`` binds the callbacks later, and
-``modules/ui.py`` calls ``main_entry.refresh_models()`` during ``create_ui``,
-so both paths see the wrapper.
+  * **Extra Networks** (Textual Inversion / Hypernetwork / any page whose items
+    live in a filtered model directory) -- ``ui_extra_networks.create_ui`` is
+    wrapped so every page's ``list_items`` runs through the filter.  The
+    ``Refresh`` button repopulates the cards from that same method, so one hook
+    covers the first paint, refreshes and the preset change event below.
+
+  * **ControlNet** -- ``lib_controlnet.global_state.get_all_controlnet_names``
+    and ``get_filtered_controlnet_names`` are wrapped, which covers the initial
+    dropdown, the refresh button, the control-type filter and the dropdowns of
+    extensions that reuse those helpers (ADetailer, Replacer, ...).
+
+Play nicely with Gradio: an Extra Networks page cannot filter itself after the
+UI was built, so the cards and the ControlNet dropdowns are pushed a fresh
+value by a ``ui_forge_preset.change`` handler that is registered once all
+components exist (``on_ui_settings`` runs last during ``create_ui``).
+
+The originals are restored on ``on_script_unloaded``.
 """
 
 from __future__ import annotations
 
 import importlib.util
+import os
 import sys
+import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Iterable
 
 
 def _load_core():
@@ -55,7 +69,15 @@ def _load_core():
 core = _load_core()
 
 _INSTALLED = False
-_ORIGINALS: dict[str, Any] = {}
+
+# Components captured while Forge builds the UI.
+_CN_MODELS: list[Any] = []
+"""ControlNet model dropdowns (``*_controlnet_model_dropdown``)."""
+
+_EXTRA_HTML: list[tuple[str, Any, Any]] = []
+"""``(tabname, page, gradio component)`` for filterable Extra Networks pages."""
+
+_WRAPPED_PAGES: set[int] = set()
 
 
 def _report(message: str, exc: BaseException | None = None) -> None:
@@ -69,6 +91,54 @@ def _report(message: str, exc: BaseException | None = None) -> None:
             errors.report(f"{prefix} {message}: {exc}", exc_info=True)
     except Exception:
         print(f"{prefix} {message}" + (f": {exc}" if exc is not None else ""))
+
+
+# ---------------------------------------------------------------------------
+# Wait feedback
+#
+# Preset switches and the first paint of a model page block the browser with no
+# hint of how long they take.  Gradio toasts run on the same request that blocks,
+# so they are pushed before the slow call and replaced when it returns.
+# ---------------------------------------------------------------------------
+
+_COST_HISTORY: dict[str, float] = {}
+
+
+def _toast(message: str, duration: float | None = 6.0) -> None:
+    """Best-effort Gradio toast; ``duration=None`` keeps it until replaced.
+
+    Outside a request (UI build time) Gradio raises, which is ignored on
+    purpose: a missing toast must never break the UI.
+    """
+    if not message:
+        return
+    try:
+        import gradio as gr  # type: ignore
+
+        try:
+            gr.Info(message, duration=duration)
+        except TypeError:
+            gr.Info(message)
+    except Exception:
+        pass
+
+
+def _remember_cost(key: str, seconds: float) -> None:
+    previous = _COST_HISTORY.get(key)
+    _COST_HISTORY[key] = seconds if previous is None else previous * 0.6 + seconds * 0.4
+
+
+def _cost_hint(key: str) -> str:
+    """Human readable estimate from earlier runs, empty when too fast to mention."""
+    seconds = _COST_HISTORY.get(key)
+    if not seconds or seconds < 0.8:
+        return ""
+    return f"（上次约 {seconds:.1f} 秒）"
+
+
+# ---------------------------------------------------------------------------
+# Checkpoint dropdown
+# ---------------------------------------------------------------------------
 
 
 def _checkpoint_infos() -> list[Any]:
@@ -93,11 +163,7 @@ def _filter(choices: list[str], preset: str | None) -> list[str]:
     return core.filter_checkpoint_choices(choices, preset, _checkpoint_infos())
 
 
-def _install() -> None:
-    global _INSTALLED
-    if _INSTALLED:
-        return
-
+def _install_checkpoints() -> None:
     try:
         from modules_forge import main_entry  # type: ignore
     except Exception as exc:
@@ -109,25 +175,40 @@ def _install() -> None:
 
     if getattr(current_refresh, "_pmm_wrapped", False) or getattr(current_preset_change, "_pmm_wrapped", False):
         # A previous import of this module installed the hooks; keep them.
-        _INSTALLED = True
         return
 
     def refresh_models():
+        _toast(f"正在按界面预设 {core.current_preset() or ''} 筛选模型列表，请稍候…{_cost_hint('checkpoints')}", duration=None)
+        started = time.perf_counter()
         checkpoints, vaes = current_refresh()
+        total = len(checkpoints)
         try:
             checkpoints = _filter(checkpoints, core.current_preset())
         except Exception as exc:
             _report("checkpoint filtering failed during refresh", exc)
+        elapsed = time.perf_counter() - started
+        _remember_cost("checkpoints", elapsed)
+        leaks = [name for name in checkpoints if "ltx" in str(name).lower()]
+        _report(
+            f"refresh_models: preset={core.current_preset()!r}, kept={len(checkpoints)}/{total}, "
+            f"video-leaks={len(leaks)}, {elapsed * 1000:.0f} ms"
+        )
+        _toast(f"模型列表已就绪（{elapsed:.1f} 秒，{len(checkpoints)} 个）", duration=3.0)
         return checkpoints, vaes
 
     def on_preset_change(preset):
+        _toast(f"正在应用界面预设 {preset}，模型列表与模型加载需要时间，请稍候…", duration=None)
+        started = time.perf_counter()
         updates = current_preset_change(preset)
         try:
-            if updates:
+            if isinstance(updates, (list, tuple)) and updates:
                 choices = _filter(_checkpoint_choices(), preset)
                 updates[0] = core.make_checkpoint_update(updates[0], choices, preset)
         except Exception as exc:
             _report(f"checkpoint filtering failed for preset {preset!r}", exc)
+        elapsed = time.perf_counter() - started
+        _remember_cost("preset", elapsed)
+        _toast(f"预设 {preset} 已应用（{elapsed:.1f} 秒）", duration=3.0)
         return updates
 
     refresh_models._pmm_wrapped = True  # type: ignore[attr-defined]
@@ -137,28 +218,513 @@ def _install() -> None:
 
     main_entry.refresh_models = refresh_models
     main_entry.on_preset_change = on_preset_change
-
-    _ORIGINALS["module"] = main_entry
-    _ORIGINALS["refresh_models"] = current_refresh
-    _ORIGINALS["on_preset_change"] = current_preset_change
-    _INSTALLED = True
     _report("installed checkpoint filter hook")
 
 
-def _restore() -> None:
-    global _INSTALLED
+# ---------------------------------------------------------------------------
+# Extra Networks (embeddings, hypernetworks, any page in a filtered directory)
+# ---------------------------------------------------------------------------
+
+
+def _page_kind(page: Any) -> str | None:
+    """Kind of the first preview directory a page serves."""
+    try:
+        directories = page.allowed_directories_for_previews() or []
+    except Exception:
+        return None
+    for directory in directories:
+        kind = core.kind_for_path(os.path.join(str(directory), "probe.safetensors"))
+        if kind is not None:
+            return kind
+    return None
+
+
+def _embedding_hints(item: Any) -> dict[str, Any]:
+    """Vector width and training checkpoint for one Textual Inversion card.
+
+    Forge already loaded every embedding at startup, so this costs a dict
+    lookup instead of opening the file again.
+    """
+    filename = item.get("filename") if hasattr(item, "get") else None
+    if not filename:
+        return {}
+    try:
+        from modules.ui_extra_networks_textual_inversion import embedding_db  # type: ignore
+
+        key = os.path.normcase(os.path.abspath(str(filename)))
+        for embedding in list(embedding_db.word_embeddings.values()):
+            name = getattr(embedding, "filename", None)
+            if name and os.path.normcase(os.path.abspath(str(name))) == key:
+                return {
+                    "shape": getattr(embedding, "shape", None),
+                    "checkpoint_name": getattr(embedding, "sd_checkpoint_name", None),
+                }
+    except Exception:
+        return {}
+    return {}
+
+
+def _hint_resolver(kind: str | None) -> Callable[[Any], dict[str, Any]] | None:
+    if kind == core.KIND_EMBEDDING:
+        return _embedding_hints
+    return None
+
+
+def _wrap_page(page: Any) -> None:
+    if id(page) in _WRAPPED_PAGES or getattr(page.list_items, "_pmm_wrapped", False):
+        _WRAPPED_PAGES.add(id(page))
+        return
+
+    kind = _page_kind(page)
+    original = page.list_items
+    resolver = _hint_resolver(kind)
+    page_name = str(getattr(page, "name", "Extra Networks"))
+    cost_key = f"page:{page_name}"
+
+    def list_items(*args, **kwargs):
+        started = time.perf_counter()
+        items = list(original(*args, **kwargs))
+        if kind not in core.FILTERABLE_KINDS:
+            return items
+        # Only announce pages that were slow before or that carry enough cards to
+        # make the first filtered paint noticeable; small pages stay silent.
+        wait_hint = _COST_HISTORY.get(cost_key, 0.0) > 0.8 or len(items) > 200
+        if wait_hint:
+            _toast(f"正在按界面预设 {core.current_preset() or ''} 缓冲「{page_name}」，请稍候…{_cost_hint(cost_key)}", duration=None)
+        try:
+            filtered = core.filter_extra_network_items(
+                items,
+                core.current_preset(),
+                hint_resolver=resolver,
+            )
+        except Exception as exc:
+            _report(f"extra networks filtering failed for {page_name!r}", exc)
+            if wait_hint:
+                _toast(f"「{page_name}」筛选失败，已保留原列表", duration=5.0)
+            return items
+        elapsed = time.perf_counter() - started
+        _remember_cost(cost_key, elapsed)
+        if wait_hint:
+            _toast(f"「{page_name}」已就绪（{elapsed:.1f} 秒，{len(filtered)} 项）", duration=3.0)
+        return filtered
+
+    list_items._pmm_wrapped = True  # type: ignore[attr-defined]
+    list_items._pmm_original = original  # type: ignore[attr-defined]
+    page.list_items = list_items
+    _WRAPPED_PAGES.add(id(page))
+    _report(f"filtering Extra Networks page {getattr(page, 'name', page)!r} (kind={kind})")
+
+
+def _install_extra_networks() -> None:
+    try:
+        from modules import ui_extra_networks  # type: ignore
+    except Exception as exc:
+        _report("cannot import modules.ui_extra_networks", exc)
+        return
+
+    current = ui_extra_networks.create_ui
+    if getattr(current, "_pmm_wrapped", False):
+        return
+
+    def create_ui(interface, unrelated_tabs, tabname):
+        try:
+            for page in list(getattr(ui_extra_networks, "extra_pages", [])):
+                _wrap_page(page)
+        except Exception as exc:
+            _report("cannot wrap Extra Networks pages", exc)
+        return current(interface, unrelated_tabs, tabname)
+
+    create_ui._pmm_wrapped = True  # type: ignore[attr-defined]
+    create_ui._pmm_original = current  # type: ignore[attr-defined]
+    ui_extra_networks.create_ui = create_ui
+
+
+# ---------------------------------------------------------------------------
+# Model load feedback
+#
+# Switching the preset, the checkpoint or the low-bits dtype makes Forge load a
+# whole diffusion model before the page answers again.  ``forge_model_reload``
+# is that blocking call; the wrapper only speaks when it will really reload.
+# ---------------------------------------------------------------------------
+
+
+def _install_model_load_toasts() -> None:
+    try:
+        from modules import sd_models  # type: ignore
+    except Exception as exc:
+        _report("cannot import modules.sd_models for load feedback", exc)
+        return
+
+    current = getattr(sd_models, "forge_model_reload", None)
+    if current is None or getattr(current, "_pmm_wrapped", False):
+        return
+
+    def forge_model_reload(*args, **kwargs):
+        name = ""
+        try:
+            parameters = sd_models.model_data.forge_loading_parameters or {}
+            info = parameters.get("checkpoint_info")
+            name = str(getattr(info, "name", "") or getattr(info, "filename", "") or "")
+            unchanged = sd_models.model_data.forge_hash == str(parameters)
+        except Exception:
+            unchanged = False
+        if unchanged:
+            return current(*args, **kwargs)
+
+        _toast(f"正在加载模型 {name or '(当前选择)'}，请稍候…{_cost_hint('model-load')}", duration=None)
+        started = time.perf_counter()
+        try:
+            return current(*args, **kwargs)
+        finally:
+            elapsed = time.perf_counter() - started
+            _remember_cost("model-load", elapsed)
+            _toast(f"模型已就绪：{name or '(当前选择)'}（{elapsed:.1f} 秒）", duration=4.0)
+
+    forge_model_reload._pmm_wrapped = True  # type: ignore[attr-defined]
+    forge_model_reload._pmm_original = current  # type: ignore[attr-defined]
+    sd_models.forge_model_reload = forge_model_reload
+    _rebind_references({current: forge_model_reload})
+    _report("installed model load feedback hook")
+
+
+# ---------------------------------------------------------------------------
+# ControlNet
+# ---------------------------------------------------------------------------
+
+def _controlnet_state() -> Any:
+    for name, module in list(sys.modules.items()):
+        if name == "lib_controlnet.global_state" or name.endswith(".lib_controlnet.global_state"):
+            return module
+    try:
+        from lib_controlnet import global_state  # type: ignore
+
+        return global_state
+    except Exception:
+        return None
+
+
+def _rebind_references(replacements: dict[Any, Any]) -> int:
+    """Swap already-imported references to the Hooked functions in place.
+
+    ``from module import fn`` copies the reference into the importer's globals,
+    so patching only the defining module leaves those call sites unfiltered.
+    """
+    if not replacements:
+        return 0
+    # ``id()`` keys keep the lookup total: module globals include unhashable
+    # values (``__spec__``, specs, dicts), which ``dict.get(value)`` rejects.
+    by_id = {id(original): (original, wrapper) for original, wrapper in replacements.items()}
+    changed = 0
+    for module in list(sys.modules.values()):
+        namespace = getattr(module, "__dict__", None)
+        if not isinstance(namespace, dict):
+            continue
+        for name, value in list(namespace.items()):
+            entry = by_id.get(id(value))
+            if entry is None or entry[0] is not value:
+                continue
+            try:
+                namespace[name] = entry[1]
+                changed += 1
+            except Exception:
+                continue
+    return changed
+
+
+def _install_controlnet() -> None:
+    state = _controlnet_state()
+    if state is None:
+        return  # ControlNet is not installed / not imported yet
+
+    current_all = getattr(state, "get_all_controlnet_names", None)
+    current_filtered = getattr(state, "get_filtered_controlnet_names", None)
+    if current_all is None or current_filtered is None:
+        return
+    if getattr(current_all, "_pmm_wrapped", False):
+        return
+
+    def lookup(name: str) -> str | None:
+        try:
+            return state.controlnet_filename_dict.get(name)
+        except Exception:
+            return None
+
+    def get_all_controlnet_names():
+        names = list(current_all())
+        try:
+            return core.filter_controlnet_names(names, core.current_preset(), lookup)
+        except Exception as exc:
+            _report("controlnet filtering failed", exc)
+            return names
+
+    def get_filtered_controlnet_names(tag):
+        names = list(current_filtered(tag))
+        try:
+            return core.filter_controlnet_names(names, core.current_preset(), lookup)
+        except Exception as exc:
+            _report("controlnet filtering failed", exc)
+            return names
+
+    get_all_controlnet_names._pmm_wrapped = True  # type: ignore[attr-defined]
+    get_all_controlnet_names._pmm_original = current_all  # type: ignore[attr-defined]
+    get_filtered_controlnet_names._pmm_wrapped = True  # type: ignore[attr-defined]
+    get_filtered_controlnet_names._pmm_original = current_filtered  # type: ignore[attr-defined]
+
+    state.get_all_controlnet_names = get_all_controlnet_names
+    state.get_filtered_controlnet_names = get_filtered_controlnet_names
+    # ``lib_controlnet.api`` (and any extension) may have imported the helper by
+    # name, which would bypass the module attribute patched above.
+    _rebind_references(
+        {
+            current_all: get_all_controlnet_names,
+            current_filtered: get_filtered_controlnet_names,
+        }
+    )
+    _report("installed ControlNet filter hook")
+
+
+# ---------------------------------------------------------------------------
+# Component capture and the preset change event
+# ---------------------------------------------------------------------------
+
+
+def _find_extra_page(elem_id: str) -> tuple[str, Any] | None:
+    """Resolve ``<tabname>_<page tabname>_cards_html`` to its page."""
+    if not elem_id.endswith("_cards_html"):
+        return None
+    try:
+        from modules import ui_extra_networks  # type: ignore
+    except Exception:
+        return None
+    for page in list(getattr(ui_extra_networks, "extra_pages", [])):
+        tabname_part = getattr(page, "extra_networks_tabname", None)
+        if not tabname_part:
+            continue
+        suffix = f"_{tabname_part}_cards_html"
+        if elem_id.endswith(suffix):
+            tabname = elem_id[: -len(suffix)]
+            if tabname:
+                return tabname, page
+    return None
+
+
+def _sync_controlnet_component(component: Any) -> None:
+    """Filter the choices of a ControlNet dropdown that already exists.
+
+    ``on_after_component`` can fire after ControlNet built its dropdown (the
+    extension is imported lazily), so the list is narrowed in place as well as
+    through the wrapped helpers.
+    """
+    try:
+        raw = list(getattr(component, "choices", None) or [])
+    except Exception:
+        return
+    if not raw:
+        return
+    pairs = [item if isinstance(item, tuple) and len(item) == 2 else (item, item) for item in raw]
+    values = [str(value) for _label, value in pairs]
+    try:
+        filtered = set(_cn_choices(core.current_preset()))
+    except Exception:
+        return
+    kept = [pair for pair in pairs if str(pair[1]) in filtered]
+    if not kept or len(kept) == len(pairs):
+        return
+    try:
+        component.choices = kept
+        if str(getattr(component, "value", None)) not in {str(value) for _l, value in kept}:
+            component.value = kept[0][1]
+    except Exception as exc:
+        _report("cannot narrow an existing ControlNet dropdown", exc)
+
+
+def _on_after_component(component=None, **kwargs) -> None:
+    elem_id = kwargs.get("elem_id") or getattr(component, "elem_id", None)
+    if not isinstance(elem_id, str) or not elem_id:
+        return
+
+    if elem_id.endswith("_controlnet_model_dropdown"):
+        if all(existing is not component for existing in _CN_MODELS):
+            _CN_MODELS.append(component)
+            _sync_controlnet_component(component)
+        return
+
+    if elem_id.endswith("_cards_html"):
+        resolved = _find_extra_page(elem_id)
+        if resolved is None:
+            return
+        tabname, page = resolved
+        if _page_kind(page) not in core.FILTERABLE_KINDS:
+            return
+        if all(entry[2] is not component for entry in _EXTRA_HTML):
+            _EXTRA_HTML.append((tabname, page, component))
+
+
+def _cn_choices(preset: str | None) -> list[str]:
+    state = _controlnet_state()
+    if state is None:
+        return []
+    try:
+        names = list(state.get_all_controlnet_names())
+        return core.filter_controlnet_names(
+            names,
+            preset,
+            lambda name: state.controlnet_filename_dict.get(name),
+        )
+    except Exception as exc:
+        _report("cannot build controlnet choices", exc)
+        return []
+
+
+def _apply_preset_to_assets(preset, *current_values):
+    """Push the filtered model lists for ``preset`` to the captured components."""
+    import gradio as gr  # imported lazily: only reachable from a Gradio event
+
+    updates: list[Any] = []
+    choices_cache: dict[str, list[str]] = {}
+
+    for index, _component in enumerate(_CN_MODELS):
+        # ``current_values[0]`` is the preset itself; the dropdowns follow it.
+        position = index + 1
+        current = current_values[position] if position < len(current_values) else None
+        key = str(preset)
+        if key not in choices_cache:
+            choices_cache[key] = _cn_choices(preset)
+        choices = choices_cache[key]
+        if not choices:
+            updates.append(gr.update())
+            continue
+        if current in choices:
+            value = current
+        elif "None" in choices:
+            value = "None"
+        else:
+            value = choices[0]
+        updates.append(gr.update(choices=choices, value=value))
+
+    for tabname, page, _component in _EXTRA_HTML:
+        try:
+            updates.append(page.create_html(tabname))
+        except Exception as exc:
+            _report(f"cannot rebuild Extra Networks page for preset {preset!r}", exc)
+            updates.append(gr.update())
+
+    return updates
+
+
+_PRESET_EVENT_REGISTERED = False
+
+
+def _register_preset_event() -> None:
+    global _PRESET_EVENT_REGISTERED
+    if _PRESET_EVENT_REGISTERED:
+        return
+    if not _CN_MODELS and not _EXTRA_HTML:
+        return
+
     try:
         from modules_forge import main_entry  # type: ignore
-    except Exception:
-        _INSTALLED = False
+
+        preset_component = getattr(main_entry, "ui_forge_preset", None)
+        if preset_component is None:
+            return
+
+        inputs = [preset_component, *_CN_MODELS]
+        outputs = [*_CN_MODELS, *(component for _tab, _page, component in _EXTRA_HTML)]
+        preset_component.change(
+            fn=_apply_preset_to_assets,
+            inputs=inputs,
+            outputs=outputs,
+            queue=False,
+            show_progress=False,
+        )
+        _PRESET_EVENT_REGISTERED = True
+        _report(
+            "preset change event registered "
+            f"(controlnet dropdowns={len(_CN_MODELS)}, extra pages={len(_EXTRA_HTML)})"
+        )
+    except Exception as exc:
+        _report("cannot register the preset change event", exc)
+
+
+# ---------------------------------------------------------------------------
+# Lifecycle
+# ---------------------------------------------------------------------------
+
+
+def _install() -> None:
+    global _INSTALLED
+    if _INSTALLED:
         return
-    for name in ("refresh_models", "on_preset_change"):
-        current = getattr(main_entry, name, None)
+
+    _install_checkpoints()
+    _install_extra_networks()
+    _install_controlnet()
+    _install_model_load_toasts()
+
+    _INSTALLED = True
+
+
+def _restore() -> None:
+    global _INSTALLED, _PRESET_EVENT_REGISTERED
+    try:
+        from modules_forge import main_entry  # type: ignore
+
+        for name in ("refresh_models", "on_preset_change"):
+            current = getattr(main_entry, name, None)
+            original = getattr(current, "_pmm_original", None)
+            if getattr(current, "_pmm_wrapped", False) and original is not None:
+                setattr(main_entry, name, original)
+    except Exception:
+        pass
+
+    try:
+        from modules import ui_extra_networks  # type: ignore
+
+        current = getattr(ui_extra_networks, "create_ui", None)
         original = getattr(current, "_pmm_original", None)
         if getattr(current, "_pmm_wrapped", False) and original is not None:
-            setattr(main_entry, name, original)
-    _ORIGINALS.clear()
+            ui_extra_networks.create_ui = original
+    except Exception:
+        pass
+
+    try:
+        from modules import sd_models  # type: ignore
+
+        current = getattr(sd_models, "forge_model_reload", None)
+        original = getattr(current, "_pmm_original", None)
+        if getattr(current, "_pmm_wrapped", False) and original is not None:
+            sd_models.forge_model_reload = original
+            _rebind_references({current: original})
+    except Exception:
+        pass
+
+    state = _controlnet_state()
+    if state is not None:
+        for name in ("get_all_controlnet_names", "get_filtered_controlnet_names"):
+            current = getattr(state, name, None)
+            original = getattr(current, "_pmm_original", None)
+            if getattr(current, "_pmm_wrapped", False) and original is not None:
+                setattr(state, name, original)
+                # Undo the ``from x import name`` rebinding done at install time.
+                _rebind_references({current: original})
+
+    try:
+        from modules import ui_extra_networks  # type: ignore
+
+        for page in list(getattr(ui_extra_networks, "extra_pages", [])):
+            current = getattr(page, "list_items", None)
+            original = getattr(current, "_pmm_original", None)
+            if getattr(current, "_pmm_wrapped", False) and original is not None:
+                page.list_items = original
+    except Exception:
+        pass
+
+    _CN_MODELS.clear()
+    _EXTRA_HTML.clear()
+    _WRAPPED_PAGES.clear()
     _INSTALLED = False
+    _PRESET_EVENT_REGISTERED = False
 
 
 def _settings() -> None:
@@ -167,12 +733,25 @@ def _settings() -> None:
 
         section = ("preset_model_matcher", "Preset Model Matcher")
         options = (
-            (core.SETTING_ENABLED, True, "Filter the Checkpoint dropdown by the current UI Preset"),
-            (core.SETTING_SHOW_UNKNOWN, False, "Also show checkpoints whose architecture cannot be detected"),
             (
-                core.SETTING_FALLBACK_ALL,
+                core.SETTING_ENABLED,
                 True,
-                "If no checkpoint matches the preset, show the unfiltered list instead of an empty one",
+                "Filter Checkpoints by the current UI Preset",
+            ),
+            (
+                core.SETTING_FILTER_EXTRA,
+                True,
+                "Filter Extra Networks cards (Textual Inversion, Hypernetwork) by the current UI Preset",
+            ),
+            (
+                core.SETTING_FILTER_CONTROLNET,
+                True,
+                "Filter the ControlNet model dropdowns by the current UI Preset",
+            ),
+            (
+                core.SETTING_SHOW_UNKNOWN,
+                False,
+                "Also show models whose architecture cannot be detected",
             ),
         )
         for key, default, label in options:
@@ -182,11 +761,27 @@ def _settings() -> None:
         _report("cannot register settings", exc)
 
 
+def _on_ui_settings() -> None:
+    _settings()
+    # Late in create_ui: every component we care about exists by now.
+    try:
+        _install_extra_networks()
+        _install_controlnet()
+    except Exception as exc:
+        _report("late hook installation failed", exc)
+    _register_preset_event()
+
+
 def _on_app_started(*_args) -> None:
     try:
         preset = core.current_preset()
+        arch = core.resolve_preset_arch(preset)
         count = len(_checkpoint_infos())
-        print(f"[Preset Model Matcher] ready: preset={preset!r}, checkpoints={count}")
+        print(
+            "[Preset Model Matcher] ready: "
+            f"preset={preset!r}, arch={arch!r}, checkpoints={count}, "
+            f"model dirs={len(core.model_directory_index())}"
+        )
     except Exception:
         pass
 
@@ -197,7 +792,8 @@ except Exception:
     script_callbacks = None
 
 if script_callbacks is not None:
-    script_callbacks.on_ui_settings(_settings)
     script_callbacks.on_before_ui(_install)
+    script_callbacks.on_after_component(_on_after_component)
+    script_callbacks.on_ui_settings(_on_ui_settings)
     script_callbacks.on_script_unloaded(_restore)
     script_callbacks.on_app_started(_on_app_started)
