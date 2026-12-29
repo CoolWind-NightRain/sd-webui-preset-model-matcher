@@ -1,6 +1,6 @@
 # sd-webui-preset-model-matcher
 
-**v1.2.0** · For Forge Neo (`sd-webui-forge-classic`)
+**v1.2.1** · For Forge Neo (`sd-webui-forge-classic`)
 
 > 中文文档: [README_zh.md](README_zh.md) · **English UI supported** (see [Interface Language](#interface-language))
 
@@ -268,6 +268,10 @@ Only `main_entry.refresh_models` / `main_entry.on_preset_change`, `ui_extra_netw
 These hooks do not start Forge, nor do they replace a real WebUI restart for verification.
 
 ## Changelog
+
+### v1.2.1
+
+- Fixed a ControlNet dropdown race during preset switching: `_cn_choices()` now reads the unwrapped `get_all_controlnet_names()` before applying the target preset filter, preventing double-filtering against a stale current preset (which could leave the dropdown empty or showing the old preset's models).
 
 ### v1.2.0
 

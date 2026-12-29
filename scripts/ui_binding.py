@@ -590,7 +590,12 @@ def _cn_choices(preset: str | None) -> list[str]:
     if state is None:
         return []
     try:
-        names = list(state.get_all_controlnet_names())
+        current_all = getattr(state, "get_all_controlnet_names", None)
+        # Use the unwrapped function: the installed hook filters by the *current*
+        # preset, which may still be stale while a preset change is in progress.
+        # Filtering that already-narrowed list again for ``preset`` can empty it.
+        original_all = getattr(current_all, "_pmm_original", current_all)
+        names = list(original_all())
         return core.filter_controlnet_names(
             names,
             preset,

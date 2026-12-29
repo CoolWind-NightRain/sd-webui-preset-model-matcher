@@ -1,6 +1,6 @@
 # sd-webui-preset-model-matcher
 
-**v1.2.0** · 适用于 Forge Neo（`sd-webui-forge-classic`）
+**v1.2.1** · 适用于 Forge Neo（`sd-webui-forge-classic`）
 
 >  English documentation: [README.md](README.md) · 支持 **中文 / English** 双语界面（见[界面语言](#界面语言)）
 
@@ -266,6 +266,10 @@ embedding 没有元数据可手动覆盖时，判定完全依赖向量宽度（7
 这两个脚本不启动 Forge，也不替代一次真实的 WebUI 重启验证。
 
 ## 更新记录
+
+### v1.2.1
+
+- 修复切换预设时 ControlNet 下拉框的竞态：`_cn_choices()` 改为先从未包装的 `get_all_controlnet_names()` 取全量名称，再按目标预设过滤一次，避免与尚未更新的当前预设二次取交集导致下拉变空或残留旧预设模型。
 
 ### v1.2.0
 
