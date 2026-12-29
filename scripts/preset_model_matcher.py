@@ -466,13 +466,136 @@ SETTING_ENABLED = "preset_model_matcher_enabled"
 SETTING_SHOW_UNKNOWN = "preset_model_matcher_show_unknown"
 SETTING_FILTER_EXTRA = "preset_model_matcher_filter_extra_networks"
 SETTING_FILTER_CONTROLNET = "preset_model_matcher_filter_controlnet"
+SETTING_LANGUAGE = "preset_model_matcher_language"
 
 _DEFAULT_SETTINGS = {
     SETTING_ENABLED: True,
     SETTING_SHOW_UNKNOWN: False,
     SETTING_FILTER_EXTRA: True,
     SETTING_FILTER_CONTROLNET: True,
+    SETTING_LANGUAGE: "auto",
 }
+
+# ---------------------------------------------------------------------------
+# Interface language (auto / zh-CN / en-US)
+#
+# ``auto`` resolves to the language the WebUI was started with: the WebUI's own
+# language option when available, then the OS locale.  The result is cached for
+# the process so a mid-session locale change does not flip notices unexpectedly.
+# Every notice is looked up through ``t()`` on each call, so selecting zh-CN or
+# en-US in Settings takes effect immediately without a restart.
+# ---------------------------------------------------------------------------
+LANGUAGE_CHOICES = ("auto", "zh-CN", "en-US")
+
+_MESSAGES: dict[str, dict[str, str]] = {
+    "cost_hint": {
+        "zh-CN": "（上次约 {seconds:.1f} 秒）",
+        "en-US": " (last time ~{seconds:.1f}s)",
+    },
+    "refreshing_checkpoints": {
+        "zh-CN": "正在按界面预设 {preset} 筛选模型列表，请稍候…{hint}",
+        "en-US": "Filtering model list for UI preset {preset}, please wait…{hint}",
+    },
+    "checkpoints_ready": {
+        "zh-CN": "模型列表已就绪（{elapsed:.1f} 秒，{count} 个）",
+        "en-US": "Model list ready ({elapsed:.1f}s, {count} models)",
+    },
+    "applying_preset": {
+        "zh-CN": "正在应用界面预设 {preset}，模型列表与模型加载需要时间，请稍候…",
+        "en-US": "Applying UI preset {preset}; loading the model list and model may take a moment, please wait…",
+    },
+    "preset_applied": {
+        "zh-CN": "预设 {preset} 已应用（{elapsed:.1f} 秒）",
+        "en-US": "Preset {preset} applied ({elapsed:.1f}s)",
+    },
+    "buffering_page": {
+        "zh-CN": "正在按界面预设 {preset} 缓冲「{page}」，请稍候…{hint}",
+        "en-US": 'Loading "{page}" for UI preset {preset}, please wait…{hint}',
+    },
+    "page_failed": {
+        "zh-CN": "「{page}」筛选失败，已保留原列表",
+        "en-US": 'Failed to filter "{page}"; keeping the original list',
+    },
+    "page_ready": {
+        "zh-CN": "「{page}」已就绪（{elapsed:.1f} 秒，{count} 项）",
+        "en-US": '"{page}" ready ({elapsed:.1f}s, {count} items)',
+    },
+    "loading_model": {
+        "zh-CN": "正在加载模型 {name}，请稍候…{hint}",
+        "en-US": "Loading model {name}, please wait…{hint}",
+    },
+    "model_ready": {
+        "zh-CN": "模型已就绪：{name}（{elapsed:.1f} 秒）",
+        "en-US": "Model ready: {name} ({elapsed:.1f}s)",
+    },
+    "current_selection": {
+        "zh-CN": "(当前选择)",
+        "en-US": "(current selection)",
+    },
+}
+
+_STARTUP_LANGUAGE: str | None = None
+
+
+def _detect_startup_language() -> str:
+    """Best-effort WebUI startup language, without any external dependency."""
+    shared = _shared_module()
+    opts = getattr(shared, "opts", None) if shared else None
+    raw = str(getattr(opts, "language", "") or "").strip().lower()
+    if raw:
+        if "zh" in raw or "中文" in raw or "chinese" in raw:
+            return "zh-CN"
+        if "en" in raw or "english" in raw:
+            return "en-US"
+
+    env = " ".join(
+        str(os.environ.get(key) or "")
+        for key in ("LANG", "LC_ALL", "LC_MESSAGES", "LANGUAGE")
+    ).lower()
+    if "zh" in env or "chinese" in env:
+        return "zh-CN"
+
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            lid = ctypes.windll.kernel32.GetUserDefaultUILanguage()
+            if (lid & 0x3FF) in (0x804, 0x404):  # zh-CN / zh-TW
+                return "zh-CN"
+        except Exception:
+            pass
+
+    try:
+        import locale
+
+        if "zh" in str(locale.getlocale()[0] or "").lower():
+            return "zh-CN"
+    except Exception:
+        pass
+    return "en-US"
+
+
+def startup_language() -> str:
+    """Language detected at startup (cached for the lifetime of the process)."""
+    global _STARTUP_LANGUAGE
+    if _STARTUP_LANGUAGE is None:
+        _STARTUP_LANGUAGE = _detect_startup_language()
+    return _STARTUP_LANGUAGE
+
+
+def current_language() -> str:
+    """Resolved interface language: ``zh-CN`` or ``en-US``."""
+    value = str(_setting(SETTING_LANGUAGE, "auto") or "auto").strip()
+    if value in ("zh-CN", "en-US"):
+        return value
+    return startup_language()
+
+
+def t(key: str, **kwargs: Any) -> str:
+    """Return a localized notice; falls back to English for unknown keys."""
+    entry = _MESSAGES.get(key) or {}
+    text = entry.get(current_language()) or entry.get("en-US") or key
+    return text.format(**kwargs) if kwargs else text
 
 
 @dataclass(frozen=True)

@@ -133,7 +133,7 @@ def _cost_hint(key: str) -> str:
     seconds = _COST_HISTORY.get(key)
     if not seconds or seconds < 0.8:
         return ""
-    return f"（上次约 {seconds:.1f} 秒）"
+    return core.t("cost_hint", seconds=seconds)
 
 
 # ---------------------------------------------------------------------------
@@ -178,7 +178,14 @@ def _install_checkpoints() -> None:
         return
 
     def refresh_models():
-        _toast(f"正在按界面预设 {core.current_preset() or ''} 筛选模型列表，请稍候…{_cost_hint('checkpoints')}", duration=None)
+        _toast(
+            core.t(
+                "refreshing_checkpoints",
+                preset=core.current_preset() or "",
+                hint=_cost_hint("checkpoints"),
+            ),
+            duration=None,
+        )
         started = time.perf_counter()
         checkpoints, vaes = current_refresh()
         total = len(checkpoints)
@@ -193,11 +200,11 @@ def _install_checkpoints() -> None:
             f"refresh_models: preset={core.current_preset()!r}, kept={len(checkpoints)}/{total}, "
             f"video-leaks={len(leaks)}, {elapsed * 1000:.0f} ms"
         )
-        _toast(f"模型列表已就绪（{elapsed:.1f} 秒，{len(checkpoints)} 个）", duration=3.0)
+        _toast(core.t("checkpoints_ready", elapsed=elapsed, count=len(checkpoints)), duration=3.0)
         return checkpoints, vaes
 
     def on_preset_change(preset):
-        _toast(f"正在应用界面预设 {preset}，模型列表与模型加载需要时间，请稍候…", duration=None)
+        _toast(core.t("applying_preset", preset=preset), duration=None)
         started = time.perf_counter()
         updates = current_preset_change(preset)
         try:
@@ -208,7 +215,7 @@ def _install_checkpoints() -> None:
             _report(f"checkpoint filtering failed for preset {preset!r}", exc)
         elapsed = time.perf_counter() - started
         _remember_cost("preset", elapsed)
-        _toast(f"预设 {preset} 已应用（{elapsed:.1f} 秒）", duration=3.0)
+        _toast(core.t("preset_applied", preset=preset, elapsed=elapsed), duration=3.0)
         return updates
 
     refresh_models._pmm_wrapped = True  # type: ignore[attr-defined]
@@ -290,7 +297,15 @@ def _wrap_page(page: Any) -> None:
         # make the first filtered paint noticeable; small pages stay silent.
         wait_hint = _COST_HISTORY.get(cost_key, 0.0) > 0.8 or len(items) > 200
         if wait_hint:
-            _toast(f"正在按界面预设 {core.current_preset() or ''} 缓冲「{page_name}」，请稍候…{_cost_hint(cost_key)}", duration=None)
+            _toast(
+                core.t(
+                    "buffering_page",
+                    preset=core.current_preset() or "",
+                    page=page_name,
+                    hint=_cost_hint(cost_key),
+                ),
+                duration=None,
+            )
         try:
             filtered = core.filter_extra_network_items(
                 items,
@@ -300,12 +315,12 @@ def _wrap_page(page: Any) -> None:
         except Exception as exc:
             _report(f"extra networks filtering failed for {page_name!r}", exc)
             if wait_hint:
-                _toast(f"「{page_name}」筛选失败，已保留原列表", duration=5.0)
+                _toast(core.t("page_failed", page=page_name), duration=5.0)
             return items
         elapsed = time.perf_counter() - started
         _remember_cost(cost_key, elapsed)
         if wait_hint:
-            _toast(f"「{page_name}」已就绪（{elapsed:.1f} 秒，{len(filtered)} 项）", duration=3.0)
+            _toast(core.t("page_ready", page=page_name, elapsed=elapsed, count=len(filtered)), duration=3.0)
         return filtered
 
     list_items._pmm_wrapped = True  # type: ignore[attr-defined]
@@ -371,14 +386,24 @@ def _install_model_load_toasts() -> None:
         if unchanged:
             return current(*args, **kwargs)
 
-        _toast(f"正在加载模型 {name or '(当前选择)'}，请稍候…{_cost_hint('model-load')}", duration=None)
+        _toast(
+            core.t(
+                "loading_model",
+                name=name or core.t("current_selection"),
+                hint=_cost_hint("model-load"),
+            ),
+            duration=None,
+        )
         started = time.perf_counter()
         try:
             return current(*args, **kwargs)
         finally:
             elapsed = time.perf_counter() - started
             _remember_cost("model-load", elapsed)
-            _toast(f"模型已就绪：{name or '(当前选择)'}（{elapsed:.1f} 秒）", duration=4.0)
+            _toast(
+                core.t("model_ready", name=name or core.t("current_selection"), elapsed=elapsed),
+                duration=4.0,
+            )
 
     forge_model_reload._pmm_wrapped = True  # type: ignore[attr-defined]
     forge_model_reload._pmm_original = current  # type: ignore[attr-defined]
@@ -757,6 +782,30 @@ def _settings() -> None:
         for key, default, label in options:
             if key not in shared.opts.data_labels:
                 shared.opts.add_option(key, shared.OptionInfo(default, label, section=section))
+        if core.SETTING_LANGUAGE not in shared.opts.data_labels:
+            try:
+                import gradio as gr  # type: ignore
+
+                shared.opts.add_option(
+                    core.SETTING_LANGUAGE,
+                    shared.OptionInfo(
+                        "auto",
+                        "Interface language (auto follows the WebUI startup language)",
+                        gr.Dropdown,
+                        {"choices": list(core.LANGUAGE_CHOICES)},
+                        section=section,
+                    ),
+                )
+            except Exception:
+                # Plain text fallback if gradio is unavailable at registration time.
+                shared.opts.add_option(
+                    core.SETTING_LANGUAGE,
+                    shared.OptionInfo(
+                        "auto",
+                        "Interface language (auto / zh-CN / en-US)",
+                        section=section,
+                    ),
+                )
     except Exception as exc:
         _report("cannot register settings", exc)
 
@@ -780,7 +829,8 @@ def _on_app_started(*_args) -> None:
         print(
             "[Preset Model Matcher] ready: "
             f"preset={preset!r}, arch={arch!r}, checkpoints={count}, "
-            f"model dirs={len(core.model_directory_index())}"
+            f"model dirs={len(core.model_directory_index())}, "
+            f"language={core.current_language()} (setting={core._setting(core.SETTING_LANGUAGE, 'auto')!r})"
         )
     except Exception:
         pass
